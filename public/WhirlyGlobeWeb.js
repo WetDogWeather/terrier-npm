@@ -35,7 +35,7 @@ if (ENVIRONMENT_IS_NODE) {
 
 // --pre-jses are emitted after the Module integration code, so that they can
 // refer to Module (if they choose; they can also define Module)
-// include: /Users/sjg/dev/Emscripten/emscripten/src/js/uniq.js
+// include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/uniq.js
 
 function unique_pred(list, compare) {
   var ptr = 1
@@ -90,8 +90,8 @@ function unique(list, compare, sorted) {
   }
   return unique_eq(list)
 }
-// end include: /Users/sjg/dev/Emscripten/emscripten/src/js/uniq.js
-// include: /Users/sjg/dev/Emscripten/emscripten/src/js/savestate.js
+// end include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/uniq.js
+// include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/savestate.js
 
 var uniq = unique;
 
@@ -433,8 +433,45 @@ main_loop:
   var proc = new Function("gl", code)
   return proc(gl)
 }
-// end include: /Users/sjg/dev/Emscripten/emscripten/src/js/savestate.js
-// include: /Users/sjg/dev/Emscripten/emscripten/src/js/scope-extensions.js
+
+function matrix16(m) {
+  return m && m.length === 16 ? m : null
+}
+
+// Names changed in MapLibre 4.4, and the current mercator transform keeps the
+// snap private as _alignedProjMatrix.
+function projMatrixOf(src) {
+  if (!src) return null
+  return matrix16(src.modelViewProjectionMatrix) || matrix16(src.projMatrix)
+}
+
+function alignedMatrixOf(src) {
+  if (!src) return null
+  return matrix16(src.alignedModelViewProjectionMatrix) || matrix16(src.alignedProjMatrix) || matrix16(src._alignedProjMatrix)
+}
+
+// gl-matrix translate only rewrites the translation column, so a real pixel snap
+// matches the camera matrix everywhere else. Anything else is a different transform.
+function isPixelSnapOf(aligned, proj) {
+  if (!matrix16(aligned) || !matrix16(proj)) return false
+  for (let i = 0; i < 12; i++) {
+    const d = aligned[i] - proj[i]
+    if (d > 1e-9 || d < -1e-9) return false
+  }
+  return true
+}
+
+function mapLibreMatrices(renderArg) {
+  const legacyTransform = Module.map && Module.map.transform
+  // The render argument is the matrix for this frame. map.transform can be a
+  // different, stale object, so it only supplies the snap of that same matrix.
+  const proj = projMatrixOf(renderArg) || projMatrixOf(legacyTransform)
+  if (!proj) return null
+  const aligned = alignedMatrixOf(renderArg) || alignedMatrixOf(legacyTransform)
+  return { proj: proj, aligned: isPixelSnapOf(aligned, proj) ? aligned : proj }
+}
+// end include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/savestate.js
+// include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/scope-extensions.js
 "use strict";
 // Based on https://github.com/thedaviddelta/scope-extensions-js
 // Object prototype additions require `hasOwnProperty` in loops.  Rather than doing that, the Google Maps API just refuses to load if there are any.
@@ -449,8 +486,8 @@ main_loop:
     };
     types.forEach(t => install(t.prototype));
 })([/*Object*/, Number, String, Boolean, ClassHandle]);
-// end include: /Users/sjg/dev/Emscripten/emscripten/src/js/scope-extensions.js
-// include: /usr/local/Cellar/emscripten/3.1.74/libexec/src/emrun_prejs.js
+// end include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/scope-extensions.js
+// include: /Users/timsylvester/src/pub/emsdk/upstream/emscripten/src/emrun_prejs.js
 /**
  * @license
  * Copyright 2013 The Emscripten Authors
@@ -471,7 +508,7 @@ if (typeof window == 'object') {
     Module['arguments'] = [];
   }
 }
-// end include: /usr/local/Cellar/emscripten/3.1.74/libexec/src/emrun_prejs.js
+// end include: /Users/timsylvester/src/pub/emsdk/upstream/emscripten/src/emrun_prejs.js
 
 
 // Sometimes an existing Module object exists with properties
@@ -1370,8 +1407,8 @@ function dbg(...args) {
 // === Body ===
 
 var ASM_CONSTS = {
-  252916: ($0) => { const v = Emval.toValue($0); v.product = v.product || null; v.level = v.level || null; if (!v.product || v.product.length == 0) { v.product = null; } if (Array.isArray(v.proj)) { v.proj = v.proj[0]; } if (v.minVal == null) { v.minVal = 0.0; } if (v.maxVal == null) { v.maxVal = 0.0; } if (v.level == null) { v.level == "none"; } if (v.timeSlices && Array.isArray(v.timeSlices)) { v.timeSlices.forEach(s => s.product = s.product || null); } },  
- 253360: ($0, $1, $2) => { _jsAsyncFetchJSON(Emval.toValue($0), Emval.toValue($1), $2); }
+  279236: ($0) => { const v = Emval.toValue($0); v.product = v.product || null; v.level = v.level || null; if (!v.product || v.product.length == 0) { v.product = null; } if (Array.isArray(v.proj)) { v.proj = v.proj[0]; } if (v.minVal == null) { v.minVal = 0.0; } if (v.maxVal == null) { v.maxVal = 0.0; } if (v.level == null) { v.level == "none"; } if (v.timeSlices && Array.isArray(v.timeSlices)) { v.timeSlices.forEach(s => s.product = s.product || null); } },  
+ 279680: ($0, $1, $2) => { _jsAsyncFetchJSON(Emval.toValue($0), Emval.toValue($1), $2); }
 };
 
 // end include: preamble.js
@@ -9328,6 +9365,14 @@ var ASM_CONSTS = {
       GLctx.bufferData(target, data ? HEAPU8.subarray(data, data+size) : size, usage);
     };
 
+  var _glBufferSubData = (target, offset, size, data) => {
+      if (GL.currentContext.version >= 2) {
+        size && GLctx.bufferSubData(target, offset, HEAPU8, data, size);
+        return;
+      }
+      GLctx.bufferSubData(target, offset, HEAPU8.subarray(data, data+size));
+    };
+
   var _glCheckFramebufferStatus = (x0) => GLctx.checkFramebufferStatus(x0);
 
   var _glClear = (x0) => GLctx.clear(x0);
@@ -9943,6 +9988,8 @@ var ASM_CONSTS = {
   
       GLctx.invalidateFramebuffer(target, list);
     };
+
+  var _glIsEnabled = (x0) => GLctx.isEnabled(x0);
 
   var _glLineWidth = (x0) => GLctx.lineWidth(x0);
 
@@ -11958,6 +12005,63 @@ var ASM_CONSTS = {
     }
     Module.controllerState['Radar'].controller = Module.radarCtl
   
+    // Intensity with precip type
+    if (!Module.enablePrecip && Module.precipCtl) {
+      if (Module.debugLayers) {
+        console.log("Stop Precip");
+      }
+      _removeControllerId(Module.precipCtl.getId());
+      precipTypeId = Module.precipCtl.getPrecipTypeControllerId();
+      if (precipTypeId) {
+        _removeControllerId(precipTypeId);
+      }
+      Module.precipCtl.removeOnFrameChange(Module.precipCtlFrameChange|0);
+      Module.precipCtl.stop(null);
+      Module.precipCtl.delete();
+      Module.precipCtl = null;
+      change = true;
+    } else if (Module.enablePrecip && !Module.precipCtl) {
+      if (Module.debugLayers) {
+        console.log("Start Precip");
+      }
+      Module.precipCtl = new Module.TrrPrecipController(Module.service, rc, Module.tracker, Module.precipSources, Module.precipTypeSources);
+      _addControllerId(Module.precipCtl.getId());
+      precipTypeId = Module.precipCtl.getPrecipTypeControllerId();
+      if (precipTypeId) {
+        _addControllerId(precipTypeId);
+      }
+      Module.precipCtl.debugMode = !!Module.debugPrecip;
+      Module.precipCtl.scale = Module.precipScale || 0.25;
+      Module.precipCtl.opacity = 0.75;
+      Module.precipCtl.varInterp = Module.TexInterpType.Linear;
+      Module.precipCtl.visInterp = Module.TexInterpType.Linear;
+      Module.precipCtl.minImportanceFactor = 5.0;
+      Module.precipCtl.connections = Module.numConnections;
+      Module.precipCtl.loadAllFrames = false;
+      Module.precipCtl.snapToFrame = true;
+      if (Module.precipStartFrame !== undefined) {
+        Module.precipCtl.startFrame = _processStartFrame(Module.precipStartFrame)
+      }
+      if (Module.selectedLevel) {
+        Module.precipCtl.level = Module.selectedLevel;
+      }
+      if (Module.precipCadence) {
+        Module.precipCtl.setCadence(...Module.precipCadence);
+      }
+      if (Module.precipTypeColorMaps) {
+          Module.precipCtl.setColorMaps(Module.precipTypeColorMaps[0],Module.precipTypeColorMaps[1],Module.precipTypeColorMaps[2],Module.precipTypeColorMaps[3]);
+      }
+      if (Module.precipCallback) {
+        Module.precipCtl.addLoadCallback(Module.precipCallback)
+      }
+      if (Module.updateFrameInfo) {
+        Module.precipCtlFrameChange = Module.precipCtl.addOnFrameChange(Module.updateFrameInfo);
+      }
+      Module.precipCtl.start(null);
+      change = true;
+    }
+    Module.controllerState['Precip'].controller = Module.precipCtl
+  
     // Wind
     if (!Module.enableWind && Module.windCtl) {
       if (Module.debugLayers) {
@@ -12007,7 +12111,7 @@ var ASM_CONSTS = {
     }
     Module.controllerState['WindUV'].controller = Module.windCtl
   
-    Module.controllers = [Module.windCtl, Module.tempCtl, Module.radarCtl].
+    Module.controllers = [Module.windCtl, Module.tempCtl, Module.radarCtl, Module.precipCtl].
                           concat(Module.controllerState.types.map(x=>Module.controllerState[x].controller)).
                           filter(Boolean);
   
@@ -12281,7 +12385,11 @@ var ASM_CONSTS = {
   
         _glfwInit();
   
-        const handle = GL.registerContext(gl, gl.getContextAttributes());
+        const attr = gl.getContextAttributes();
+        attr.majorVersion = 2;  // this seems necessary for `GL.currentContext.version` to be set, which is critical to WebGL2 APIs
+        attr.minorVersion = 0;
+        const handle = GL.registerContext(gl, attr);
+  
         // Store handle so we can delete context on cleanup
         Module._glContextHandle = handle;
         if (handle) {
@@ -12345,21 +12453,17 @@ var ASM_CONSTS = {
             const height = Module.canvas.height;
             const center = Module.map.getCenter();
             const zoom = Module.map.getZoom();
-            const fieldOfView = Module.map._fov * 180 / Math.PI;
+            //const fieldOfView = Module.map._fov * 180 / Math.PI;
             const tileSize = 256; //Module.map.transform.tileSize;
-            projMatrix = null
-            if (Module.map.transform.projMatrix != undefined) {
-              projMatrix = Module.map.transform.projMatrix;
-            } else {
-              if (Module.map.transform.modelViewProjectionMatrix != undefined) {
-                projMatrix = Module.map.transform.modelViewProjectionMatrix;
-              }
-            }
-            if (projMatrix == undefined) {
+            // maplibre 5+ passes the matrix in the render input; maplibre 6 has no map.transform
+            const matrices = mapLibreMatrices(matrix);
+            if (!matrices) {
               console.log("Unable to find projection matrix for MapLibre.  No rendering.")
+              stack.pop();
               return
             }
-            Module.overlay.render(width, height, tileSize, center.lng, center.lat, zoom, 0.0, projMatrix, true);
+            Module.overlay.render(width, height, tileSize, center.lng, center.lat, zoom, 0.0,
+              matrices.proj, matrices.aligned, true);
   
             Module.lastRenderTime = new Date().getTime();
         }
@@ -12537,7 +12641,7 @@ var ASM_CONSTS = {
                                         tileSize, 
                                         extent.center.longitude, extent.center.latitude, 
                                         0.0, worldSize, 
-                                        transform, true);    
+                                        transform, transform, true);    
                   Module.lastRenderTime = new Date().getTime();
               }
               stack.pop();
@@ -12676,9 +12780,16 @@ var ASM_CONSTS = {
           const width = Module.canvas.width;
           const height = Module.canvas.height;
           const tileSize = 128;
+          const projMatrix = projMatrixOf(transform);
+          if (!projMatrix) {
+            stack.pop();
+            return
+          }
+          const alignedCandidate = alignedMatrixOf(transform);
+          const alignedMatrix = isPixelSnapOf(alignedCandidate, projMatrix) ? alignedCandidate : projMatrix;
           Module.overlay.render(width, height, tileSize, 
             transform.centerLng, transform.centerLat, transform.zoom, transform.worldSize,
-            transform.projMatrix, false);
+            projMatrix, alignedMatrix, false);
   
           Module.lastRenderTime = new Date().getTime();
         }
@@ -12743,10 +12854,22 @@ var ASM_CONSTS = {
   Module['_postLoadInit'] = _postLoadInit;
 
 
+  function _random_get(buffer, size) {
+  try {
+  
+      randomFill(HEAPU8.subarray(buffer, buffer + size));
+      return 0;
+    } catch (e) {
+    if (typeof FS == 'undefined' || !(e.name === 'ErrnoError')) throw e;
+    return e.errno;
+  }
+  }
+
   var _shutdownWebglCanvas = function shutdownWebglCanvas() {
       // Shut down the existing layers
       Module.enableTemp = false
       Module.enableRadar = false
+      Module.enablePrecip = false
       Module.enableWind = false
       Module.controllers.forEach(x => x.enable = false)
       Module.updateOverlay();
@@ -13119,6 +13242,8 @@ var wasmImports = {
   /** @export */
   glBufferData: _glBufferData,
   /** @export */
+  glBufferSubData: _glBufferSubData,
+  /** @export */
   glCheckFramebufferStatus: _glCheckFramebufferStatus,
   /** @export */
   glClear: _glClear,
@@ -13211,6 +13336,8 @@ var wasmImports = {
   /** @export */
   glInvalidateFramebuffer: _glInvalidateFramebuffer,
   /** @export */
+  glIsEnabled: _glIsEnabled,
+  /** @export */
   glLineWidth: _glLineWidth,
   /** @export */
   glLinkProgram: _glLinkProgram,
@@ -13267,6 +13394,8 @@ var wasmImports = {
   /** @export */
   invoke_iiii,
   /** @export */
+  invoke_iiiiii,
+  /** @export */
   invoke_iiiiiii,
   /** @export */
   invoke_iiiiiiii,
@@ -13299,7 +13428,9 @@ var wasmImports = {
   /** @export */
   invoke_viiiiiiiiiiiiiii,
   /** @export */
-  proc_exit: _proc_exit
+  proc_exit: _proc_exit,
+  /** @export */
+  random_get: _random_get
 };
 var wasmExports;
 createWasm();
@@ -13423,6 +13554,17 @@ function invoke_iiii(index,a1,a2,a3) {
   var sp = stackSave();
   try {
     return getWasmTableEntry(index)(a1,a2,a3);
+  } catch(e) {
+    stackRestore(sp);
+    if (!(e instanceof EmscriptenEH)) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_iiiiii(index,a1,a2,a3,a4,a5) {
+  var sp = stackSave();
+  try {
+    return getWasmTableEntry(index)(a1,a2,a3,a4,a5);
   } catch(e) {
     stackRestore(sp);
     if (!(e instanceof EmscriptenEH)) throw e;
@@ -14055,11 +14197,11 @@ run();
 
 // end include: postamble.js
 
-// include: /Users/sjg/dev/Emscripten/emscripten/src/js/post.js
+// include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/post.js
 
-// end include: /Users/sjg/dev/Emscripten/emscripten/src/js/post.js
+// end include: /Users/timsylvester/src/wdw/Emscripten/emscripten/src/js/post.js
 
-// include: /usr/local/Cellar/emscripten/3.1.74/libexec/src/emrun_postjs.js
+// include: /Users/timsylvester/src/pub/emsdk/upstream/emscripten/src/emrun_postjs.js
 /**
  * @license
  * Copyright 2013 The Emscripten Authors
@@ -14109,7 +14251,7 @@ if (typeof window == "object" && (typeof ENVIRONMENT_IS_PTHREAD == 'undefined' |
     // logs.
     // Note: This was causing too many random 404s
     // if (document.URL.search("localhost") != -1 || document.URL.search(":6931/") != -1) {
-    if (false) {
+    if (false) {      
       var emrun_http_sequence_number = 1;
       var prevPrint = out;
       var prevErr = err;
@@ -14157,5 +14299,5 @@ if (typeof window == "object" && (typeof ENVIRONMENT_IS_PTHREAD == 'undefined' |
     emrun_register_handlers();
   }
 }
-// end include: /usr/local/Cellar/emscripten/3.1.74/libexec/src/emrun_postjs.js
+// end include: /Users/timsylvester/src/pub/emsdk/upstream/emscripten/src/emrun_postjs.js
 

@@ -1,22 +1,5 @@
 var Module
 
-var wgJSurl = "WhirlyGlobeWeb.js"
-var wgWASMurl = "WhirlyGlobeWeb.wasm"
-
-// Trigger vite to include these which we'll load ourselves
-if (import.meta.env.PROD || import.meta.env.DEV) {
-    import("../public/WhirlyGlobeWeb.js?url").then((resURL) => {
-                                                        if ('default' in resURL) {
-                                                            wgJSurl = resURL.default
-                                                        }
-                                                    })
-    import("../public/WhirlyGlobeWeb.wasm?url").then((resURL) => {
-                                                        if ('default' in resURL) {
-                                                            wgWASMurl = resURL.default
-                                                        }
-                                                    })
-}
-
 // Inside a bounding box check
 function TerrierInside(ll,ur,x,y) {
     return ll[0] < x && ll[1] < y && x < ur[0] && y < ur[1];
@@ -41,12 +24,69 @@ function TerrierOverlapOneWay(bbA,bbB) {
     bbA[1] <= bbB[1] && bbB[3] <= bbA[3]);
 }
 
+// -gsource-map injects emscripten_loadSourceMap, which turns window.location
+// into a .wasm.map URL. On http://localhost:5173/ that is the HTML page.
+// SourceMapConsumer then throws and never calls removeRunDependency('sourcemap'),
+// so the runtime stays at "still waiting on run dependencies" after the wasm
+// has already loaded. Load the map from beside WhirlyGlobeWeb.js, and never
+// hold startup on it.
+function loadWasmSourceMap() {
+    const url = new URL('WhirlyGlobeWeb.wasm.map', window.location.href).href;
+    console.log('Loading source map data from ' + url + '..');
+    const xhr = new XMLHttpRequest();
+    xhr.onreadystatechange = function() {
+        if (xhr.readyState !== 4) return;
+        if (xhr.status === 200 || xhr.status === 0) {
+            try {
+                globalThis.emscripten_source_map = new window.sourceMap.SourceMapConsumer(xhr.responseText);
+                console.log('Source map data loaded.');
+            } catch (e) {
+                console.warn('Source map parse failed', e);
+            }
+        } else {
+            console.warn('Source map data loading failed with status code ' + xhr.status + '.');
+        }
+    };
+    xhr.open('GET', url, true);
+    xhr.responseType = 'text';
+    xhr.send(null);
+}
+
+function preRunWithoutBlockingSourceMap() {
+    const preRun = [];
+    const push = preRun.push.bind(preRun);
+    preRun.push = function (...fns) {
+        for (const fn of fns) {
+            push(fn && fn.name === 'emscripten_loadSourceMap' ? loadWasmSourceMap : fn);
+        }
+        return preRun.length;
+    };
+    return preRun;
+}
+
 /** 
  * The Terrier Layer represents a single data layer, like temperature or
  * wind.  Don't create one of these directly, have the TerrierOverlay do it
  * for you with the startLayer() call.  But once you have a TerrierLayer,
  * you can modify it with this object.
  **/
+const WIND_TRAIL_FIELDS = ['trailCount', 'trailLifetime', 'texRate', 'texVelRate', 'texVelExp', 'trailWidth', 'trailAdvance', 'centerCount', 'minLength', 'trailVelExp', 'minVelocity', 'maxVelocity', 'turnAngleLimit', 'turnErrorLimit', 'fadeIn', 'fadeOut', 'trailOpacity', 'texPeriod', 'texOffsetX', 'texOffsetY', 'sampleMode']
+
+function applyWindTrailFields(target, values) {
+    if (!target || !values) {
+        return
+    }
+    WIND_TRAIL_FIELDS.forEach((name) => {
+        if (values[name] != null) {
+            try {
+                target[name] = Number(values[name])
+            } catch (e) {
+                // The loaded module may predate this property.
+            }
+        }
+    })
+}
+
 class TerrierLayer {
 
     /**
@@ -70,25 +110,20 @@ class TerrierLayer {
     }
 
     /**
-     * This draws an arrow into a canvas and then returns a raw image.
-     * Not something you need to be calling, we use it for wind arrows
+     * Draws an arrow into a canvas and returns a PNG data URL.
+     * Used as the default wind-arrow texture.
      */
     drawArrowIntoCanvas() {
-        var canvas = document.createElement('canvas');
-        canvas.id     = "temp";
-        canvas.width  = 190;
+        let canvas = document.createElement('canvas');
+        canvas.width = 190;
         canvas.height = 235;
-        canvas.style.zIndex   = 9;
-        canvas.style.position = "absolute";
-        canvas.style.border   = "0px";
         let ctx = canvas.getContext('2d');
-        var path = new Path2D('m0 80 79-80 81 80-14.1 14.1-55.9-55.8v181.7h-20v-181.7l-55.8 55.8z');
+        let path = new Path2D('m0 80 79-80 81 80-14.1 14.1-55.9-55.8v181.7h-20v-181.7l-55.8 55.8z');
         ctx.strokeStyle = "white";
         ctx.lineWidth = 20.0;
-        ctx.translate(15.0,-10.0);
+        ctx.translate(15.0, -10.0);
         ctx.stroke(path);
-        let url = canvas.toDataURL("image/png");
-        return url
+        return canvas.toDataURL("image/png");
     }
 
     // Internal param parsing.  Don't call this.
@@ -96,7 +131,7 @@ class TerrierLayer {
         if (params === undefined) {
             params = {}
         }
-        if ('level' in params) {
+        if ('level' in params && params.level.length > 0) {
             this.level = params['level']
         }
         if ('colorMap' in params) {
@@ -104,6 +139,9 @@ class TerrierLayer {
         }
         if ('snowColorMap' in params) {
             this.snowColorMap = params['snowColorMap']
+        }
+        if ('precipTypeColorMaps' in params) {
+            this.precipTypeColorMaps = params['precipTypeColorMaps']
         }
         if ('renderScale' in params) {
             this.renderScale = params['renderScale']
@@ -114,16 +152,23 @@ class TerrierLayer {
         if ('startFrame' in params) {
             this.startFrame = params['startFrame']
         }
-        var hasImportScale = false
+        let hasImportScale = false
         if ('importFactor' in params) {
             this.importScale = params['importFactor']
             hasImportScale = true
+        }
+        if ('trails' in params) {
+            this.trails = params['trails']
         }
         if ('arrows' in params) {
             this.arrows = params['arrows']
         }
         if ('loadCallback' in params) {
             this.loadCallback = params['loadCallback']
+        }
+        this.outputFrameInfo = false
+        if ('frameInfo' in params) {
+            this.outputFrameInfo = params['frameInfo']
         }
         if ('source' in params) {
             // model, region, type, variable, level
@@ -144,9 +189,10 @@ class TerrierLayer {
         }
         // Optional temperature sources for reflectivity precip type
         let temperatureJsonSources = params['temperatureSources']
+        // Optional precip type sources for reflectivity precip type
+        let precipTypeJsonSources = params['precipTypeSources']
 
         let dataType = jsonSources[0].dataType
-        this.dataType = dataType
 
         // Note: Need to line up the internal types with what Boxer is publishing
         if (dataType == "velocity") {
@@ -158,14 +204,18 @@ class TerrierLayer {
         }
 
         // Convert to TrrDataSources
-        var sources = []
+        let sources = []
         jsonSources.forEach(jsonSource => {
+            let level = jsonSource.level
+            if (this.level) {
+                level = this.level
+            }
             let source = new globalThis.Module.TrrDataSource(
                 jsonSource.source,
                 jsonSource.region,
                 jsonSource.product,
                 jsonSource.variable,
-                jsonSource.level,
+                level,
                 jsonSource.interval,
                 jsonSource.temporalType,
                 jsonSource.dataType,
@@ -184,7 +234,7 @@ class TerrierLayer {
             }
             sources.push(source)
         })
-        var temperatureSources = null
+        let temperatureSources = null
         if (temperatureJsonSources != undefined && temperatureJsonSources && temperatureJsonSources.length > 0) {
             temperatureSources = []
             temperatureJsonSources.forEach(jsonSource => {
@@ -213,17 +263,52 @@ class TerrierLayer {
                 temperatureSources.push(source)
             })
         }
+        let precipTypeSources = null
+        if (precipTypeJsonSources != undefined && precipTypeJsonSources && precipTypeJsonSources.length > 0) {
+            precipTypeSources = []
+            precipTypeJsonSources.forEach(jsonSource => {
+                let source = new globalThis.Module.TrrDataSource(
+                    jsonSource.source,
+                    jsonSource.region,
+                    jsonSource.product,
+                    jsonSource.variable,
+                    jsonSource.level,
+                    jsonSource.interval,
+                    jsonSource.temporalType,
+                    jsonSource.dataType,
+                    jsonSource.projection,
+                    jsonSource.depth,
+                    jsonSource.isGlobal,
+                    jsonSource.hasMissingValues,
+                    jsonSource.zeroNoData,
+                    jsonSource.importanceScale,
+                    jsonSource.enableForRange[0],
+                    jsonSource.enableForRange[1]
+                )
+                if ('cadence' in jsonSource) {
+                    let cadence = jsonSource['cadence']
+                    source.setClipCadence(cadence[0],cadence[1],cadence[2])
+                }
+                precipTypeSources.push(source)
+            })
+        }
 
         // Look for a matching controller state below
         let findControllerState = (name) => {
-            for (var key in globalThis.Module.controllerState) {
+            for (let key in globalThis.Module.controllerState) {
                 if (key.toLowerCase() == name.toLowerCase()) {
                     return globalThis.Module.controllerState[key]
                 }
             }
         }
 
-        var foundState = null
+        // Reflectivity may use the radar or the newer precip controller
+        if (dataType == 'reflectivity' && precipTypeSources) {
+            dataType = 'precip'
+        }
+        this.dataType = dataType
+
+        let foundState = null
         // TODO: Switch to an a/b/c/d endpoint and set this high
         globalThis.Module.numConnections = Terrier.numConnections
         switch (dataType) {
@@ -246,48 +331,63 @@ class TerrierLayer {
                 if (this.loadCallback !== null && this.loadCallback !== undefined) {
                     globalThis.Module.windCallback = this.loadCallback
                 }
-                if (this.arrows !== null && this.arrows !== undefined) {
-                    // Start loading an image and we'll set up the arrows when it arrives
-                    var imageUrl
-                    if ('image' in this.arrows)
+                if (this.trails !== null && this.trails !== undefined) {
+                    // Optional PNG for the trail. An empty URL keeps the generated texture.
+                    let imageUrl = ''
+                    if ('image' in this.trails && this.trails['image'])
+                        imageUrl = this.trails['image']
+                    let windTrails = new globalThis.Module.TrrWindTrails(imageUrl)
+                    if ('speed' in this.trails && this.trails['speed'] != null)
+                        windTrails.trailSpeed = this.trails['speed']
+                    applyWindTrailFields(windTrails, this.trails)
+                    this._pendingWindTrails = windTrails
+                    setTimeout(() => {
+                        // Sliders can change the values before this runs.
+                        applyWindTrailFields(windTrails, this.trails)
+                        this._pendingWindTrails = null
+                        let windControl = findControllerState("winduv")
+                        if (windControl && windControl.controller) {
+                            windControl.controller.setWindTrails(windTrails)
+                        }
+                        windTrails.delete();
+                    }, 0)
+                } else if (this.arrows !== null && this.arrows !== undefined) {
+                    // Optional PNG. When omitted, a generated arrow is used.
+                    let imageUrl
+                    if ('image' in this.arrows && this.arrows['image'])
                         imageUrl = this.arrows['image']
                     else
                         imageUrl = this.drawArrowIntoCanvas()
-                    // Set up arrows fields
-                    var cutoff = 2.57
-                    if ('cutoff' in this.arrows) {
+                    let cutoff = 2.57
+                    if ('cutoff' in this.arrows && this.arrows['cutoff'] != null)
                         cutoff = this.arrows['cutoff']
-                    }
-                    var speed = [2.57, 40.0];
-                    if ('speed' in this.arrows) {
+                    let speed = [2.57, 40.0]
+                    if ('speed' in this.arrows && this.arrows['speed'])
                         speed = this.arrows['speed']
-                    }
-                    var minSize = [5,10]
-                    var maxSize = [20,40]
-                    if ('size' in this.arrows) {
+                    let minSize = [5, 10]
+                    let maxSize = [20, 40]
+                    if ('size' in this.arrows && this.arrows['size']) {
                         minSize = this.arrows.size[0]
                         maxSize = this.arrows.size[1]
                     }
-                    var layout = [100,100]
-                    if ('layout' in this.arrows) {
+                    let layout = [100, 100]
+                    if ('layout' in this.arrows && this.arrows['layout'])
                         layout = this.arrows['layout']
-                    }
-                    var colors = [0xFF000000,0xFF000000]
-                    if ('colors' in this.arrows) {
+                    let colors = [0xFF000000, 0xFF000000]
+                    if ('colors' in this.arrows && this.arrows['colors'])
                         colors = this.arrows['colors']
-                    }
-                    let windArrows = new globalThis.Module.TrrWindArrows(cutoff, 
-                                                            speed[0], speed[1], 
+                    let windArrows = new globalThis.Module.TrrWindArrows(cutoff,
+                                                            speed[0], speed[1],
                                                             minSize[0], minSize[1], maxSize[0], maxSize[1],
                                                             layout[0], layout[1],
-                                                            colors[0], colors[1], 
+                                                            colors[0], colors[1],
                                                             imageUrl)
                     setTimeout(() => {
                         let windControl = findControllerState("winduv")
-                        if (windControl) {
-                            windControl.controller.setWindArrows(windArrows)    
-                            windArrows.delete();                        
+                        if (windControl && windControl.controller) {
+                            windControl.controller.setWindArrows(windArrows)
                         }
+                        windArrows.delete();
                     }, 0)
                 }
 
@@ -342,6 +442,35 @@ class TerrierLayer {
                     globalThis.Module.tempSources = null
                 foundState = findControllerState("radar")
                 break;
+            case "precip":
+                globalThis.Module.enablePrecip = true
+                globalThis.Module.numConnections = 32
+                globalThis.Module.precipColorMap = this.colorMap ? this.colorMap : Terrier.RADAR_COLORS_NOT_GREY;
+                globalThis.Module.precipCadence = this.cadence
+                if (this.level !== null && this.level !== undefined) {
+                    globalThis.Module.selectedLevel = this.level
+                } else {
+                    globalThis.Module.selectedLevel = null
+                }
+                if (!hasImportScale) {
+                    this.importScale = 16.0
+                }
+                if (this.startFrame !== null && this.startFrame !== undefined) {
+                    globalThis.Module.precipStartFrame = this.startFrame
+                }
+                if (this.loadCallback !== null && this.loadCallback !== undefined) {
+                    globalThis.Module.precipCallback = this.loadCallback
+                }
+                globalThis.Module.precipScale = this.renderScale
+                globalThis.Module.precipSources = sources
+                if (precipTypeSources) {
+                    globalThis.Module.precipTypeSources = precipTypeSources
+                    globalThis.Module.precipTypeColorMaps = this.precipTypeColorMaps ? this.precipTypeColorMaps : 
+                                                                [Terrier.PRECIP_RAIN_COLORS, Terrier.PRECIP_SNOW_COLORS, Terrier.PRECIP_FRZR_COLORS, Terrier.PRECIP_SLEET_COLORS];
+                } else
+                    globalThis.Module.precipTypeSources = null
+                foundState = findControllerState("precip")
+                break;
             case "visual":
                 globalThis.Module.enableVisual = true
                 globalThis.Module.visualCadence = this.cadence
@@ -355,7 +484,6 @@ class TerrierLayer {
                 globalThis.Module.visualSources = sources
                 break;
             // And the rest more generic
-            // TODO: Pass in the colormap
             default:
                 // Look for the controller state
                 foundState = findControllerState(dataType)
@@ -391,11 +519,26 @@ class TerrierLayer {
         foundState.sources = sources
         this.sources = sources
         this.temperatureSources = temperatureSources
+        this.precipTypeSources = precipTypeSources
         this.state = foundState
 
         if (this.cadence) {
             let now = Date.now()
             this.ovl.setTimeRange(now+this.cadence[0]*1000,now+this.cadence[1]*1000)
+        }
+
+        // Write out the selected frames for display
+        let terrierLayer = this
+        globalThis.Module.updateFrameInfo = (selectFrames) => {
+            if (terrierLayer.outputFrameInfo) {
+                let manifest = selectFrames.manifest
+                console.log("Selected frame: " + manifest.source + " " + manifest.region + " " + manifest.product + " " + manifest.variable)
+                console.log("  blend: ", selectFrames.interpolation)
+                selectFrames.slices.forEach( (slice) => {
+                    console.log("  " + "forecastEpoch: " + new Date((slice.forecastEpoch-slice.forecastDelta)*1000).toUTCString() + " delta: " + slice.forecastDelta + "s")
+                })
+                manifest.delete()
+            }
         }
 
         // This creates the controls if they're not there already
@@ -437,6 +580,9 @@ class TerrierLayer {
     setLevel(newLevel) {
         if (this.level != newLevel) {
             this.level = newLevel
+            // if (this.state && this.state.controller) {
+            //     this.state.controller.level = newLevel
+            // }
             this.refresh()
         }
     }
@@ -470,6 +616,14 @@ class TerrierLayer {
             });
             this.temperatureSources = undefined
         }
+        if (this.precipTypeSources) {
+            this.precipTypeSources.forEach(source => {
+                // Call shutdown() before delete() to properly release WASM resources
+                try { source.shutdown(); } catch (e) { }
+                source.delete()
+            });
+            this.precipTypeSources = undefined
+        }
         switch (this.dataType) {
             // Three of these are special
             case "wind_uv":
@@ -483,6 +637,9 @@ class TerrierLayer {
             case "reflectivity":
                 globalThis.Module.enableRadar = false
                 break;
+            case "precip":
+                globalThis.Module.enablePrecip = false
+                break;
             // And the rest more generic
             case "visual":
                 globalThis.Module.enableVisual = false
@@ -492,7 +649,8 @@ class TerrierLayer {
                     this.state.enabled = false
                 }
                 break;
-        }        
+        }      
+        globalThis.Module.updateFrameInfo = null  
     }
 
     /**
@@ -561,6 +719,38 @@ class TerrierLayer {
     }
 
     /**
+     * Update one live wind-trail parameter. Stored values are copied onto the
+     * trail object at startup. Later changes go straight to the wind controller.
+     * @param {string} name trailCount, trailLifetime, texRate, texVelRate, texVelExp, trailWidth, trailAdvance, centerCount, minLength, trailVelExp, minVelocity, maxVelocity, turnAngleLimit, turnErrorLimit, fadeIn, fadeOut, trailOpacity, texPeriod, texOffsetX, texOffsetY, or sampleMode
+     * @param {number} value
+     */
+    setTrailParam(name, value) {
+        if (!WIND_TRAIL_FIELDS.includes(name)) {
+            return
+        }
+        const numeric = Number(value)
+        if (this.trails) {
+            this.trails[name] = numeric
+        }
+        if (this._pendingWindTrails) {
+            try {
+                this._pendingWindTrails[name] = numeric
+            } catch (e) {
+                // The loaded module may predate this property.
+            }
+        }
+        const controller = this.state && this.state.controller
+        if (controller) {
+            try {
+                controller[name] = numeric
+                globalThis.Module.repaint()
+            } catch (e) {
+                // The loaded module may predate this property.
+            }
+        }
+    }
+
+    /**
      * Terrier controls its color maps a TrrShaderColorMap object.  You
      * typically pass in a couple of arrays to do this, one for color
      * and one for value, but those are turned into a TrrShaderColorMap which
@@ -588,6 +778,30 @@ class TerrierLayer {
         this.colorMap = colorMap
         this.state.controller.colorMap = colorMap
         globalThis.Module.repaint()
+    }
+
+    /**
+     * Optional speed color map for wind trails.
+     * Pass null or omit the map to use the trail texture's own color and alpha.
+     * When a map is set, the trail uses those colors and only the texture's alpha.
+     * @param {TrrShaderColorMap|null} colorMap
+     */
+    setTrailColorMap(colorMap) {
+        this.trailColorMap = colorMap || null
+        const controller = this.state && this.state.controller
+        if (!controller) {
+            return
+        }
+        try {
+            if (colorMap) {
+                controller.setTrailColorMap(colorMap)
+            } else {
+                controller.clearTrailColorMap()
+            }
+            globalThis.Module.repaint()
+        } catch (e) {
+            // The loaded module may predate trail color maps.
+        }
     }
 
     /**
@@ -636,8 +850,8 @@ class TerrierLayer {
         if (globalThis.Module === undefined || globalThis.Module.canvas === undefined) {
             return null
         }
-        var ret = this.state.controller.queryValue(x / globalThis.Module.canvas.width, y / globalThis.Module.canvas.height)
-        var loc = this.state.controller.queryLocation(x, y);
+        let ret = this.state.controller.queryValue(x / globalThis.Module.canvas.width, y / globalThis.Module.canvas.height)
+        let loc = this.state.controller.queryLocation(x, y);
         if (!Array.isArray(ret)) {
             ret = [ret]
         }
@@ -663,7 +877,7 @@ class TerrierLayer {
         if (globalThis.Module === undefined || globalThis.Module.canvas === undefined) {
             return null
         }
-        var ret = this.state.controller.queryLocation(x, y);
+        let ret = this.state.controller.queryLocation(x, y);
         if (!Array.isArray(ret)) {
             ret = []
         }
@@ -740,15 +954,42 @@ class TerrierOverlay {
      * 'current' just sets the current time where 'first' or 'last' will snap to the appropriate
      * frame time.  You would use 'last' for radar, for example to show the most recent radar.
      * 
-     * 'arrows' is a set of parameters to control directional arrows for a wind layer.
-     * That can contain the following parameters:
-     * 'cutoff' in m/s below which no arrow is displayed.
-     * 'speed' is a 2 component array of the min and max speed for scaling arrows.
-     * 'size' is 2 2 component arrays defining the mix and max size in x and y.
-     * 'layout' is a 2 component array defining a grid to lay the arrows out on.
-     * 'colors' is a 2 component array of standard 3 component color values (with alpha defined first)
-     * that will be used to scale from min to max.
-     * 'image' is an optional URL for the PNG you'd like to use rather than our default arrow.
+     * 'arrows' enables screen-space wind arrows. It is ignored when 'trails' is also set.
+     * It can contain:
+     * 'cutoff', speed in m/s below which no arrow is shown. Default 2.57.
+     * 'speed', a [min, max] pair in m/s used to scale arrow size and color. Default [2.57, 40].
+     * 'size', [[minX, minY], [maxX, maxY]] pixel sizes. Default [[5, 10], [20, 40]].
+     * 'layout', a [x, y] grid spacing in pixels. Default [100, 100].
+     * 'colors', a [min, max] pair of 0xAARRGGBB values. Default black for both.
+     * 'image', an optional PNG URL. When omitted, a generated arrow is used.
+     * Omit both 'arrows' and 'trails' to show the wind raster alone.
+     *
+     * 'trails' enables animated wind trails. It can contain:
+     * 'image', an optional PNG URL for the trail. When omitted, a generated texture is used.
+     * 'speed', how fast the trail pattern moves, as a multiple of the default. 2 is twice as fast.
+     * 'texRate', texture cycles per second before the speed term.
+     * 'texVelRate', how strongly wind speed speeds the texture.
+     * 'texVelExp', log-scale base for that speed term. 0 or 1 is linear.
+     * 'trailWidth', pixel width of the trail.
+     * 'trailAdvance', pixel distance between trail points.
+     * 'centerCount', how many centers each trail integrates, from 2 to 64.
+     * 'minLength', minimum path length in pixels. A trail that stops short of this is hidden.
+     * 'trailVelExp', velocity exponent for trail spacing. 0 keeps a constant advance.
+     * 'minVelocity', wind slower than this, in m/s, keeps the previous direction.
+     * 'maxVelocity', wind speed in m/s that maps to the top of the velocity scale.
+     * 'turnAngleLimit', cosine of the widest turn allowed. 1 is straight ahead and -1 allows a reversal. The trail also limits turns from its width and advance, and uses the stricter of the two.
+     * 'turnErrorLimit', accumulated turn error allowed before the trail stops. Higher lets it bend through sharper wind.
+     * 'fadeIn', seconds for a new trail to fade in.
+     * 'fadeOut', seconds for a trail to fade out at the end of its life.
+     * 'trailOpacity', trail alpha from 0 to 1, separate from the wind raster opacity.
+     * 'texPeriod', how many times the texture repeats along the trail.
+     * 'texOffsetX', texture shift across the trail.
+     * 'texOffsetY', texture shift along the trail.
+     * 'sampleMode', how the trail reads the wind target. 0 is nearest, 1 is bilinear, 2 is cubic.
+     * 'trailCount', how many wind trails to keep. Changing it resizes the live set.
+     * 'trailLifetime', longest a trail stays up, in seconds. New trails vary down to a fifth of this.
+     * Omitted numeric values use TrrWindTrails.defaults().
+     * 'frameInfo' is an optional bool that will write the current frames being displayed to the console
      * 
      * 'loadCallback' is a Javascript function you pass in that will be called as soon as the 
      * layer has loaded its manifest.  Your function's only argument is the manifest object.
@@ -768,7 +1009,7 @@ class TerrierOverlay {
      */
     startLayer(layerName,params) {
         // Wrap the layer around the newly updates state
-        var layer = new TerrierLayer(layerName,params,this)
+        let layer = new TerrierLayer(layerName,params,this)
 
         this.activeLayers.add(layer)
 
@@ -879,7 +1120,7 @@ class TerrierOverlay {
      * Nearest frame mode means we snap to the nearest frame time when setting
      * the value (and tracker) for display.
      * 
-     * @param {double} nearFrame 
+     * @param {bool} nearFrame 
      */
     setNearestFrame(nearFrame) {
         if (globalThis.Module === undefined || globalThis.Module.tracker === undefined) { return }
@@ -1061,7 +1302,7 @@ class TerrierModule {
              0xffff0139, 0xffff0139,
              0xfff704fc
             ]);
-                
+
         Terrier.RADAR_COLORS_GREY = Terrier.createColorMap([-30, 5, 70], [0x00000000, 0xFF111111, 0xFFFFFFFF]);
         Terrier.RADAR_COLORS_NOT_GREY = Terrier.createColorMap([
         -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75
@@ -1095,11 +1336,108 @@ class TerrierModule {
             true, true, true, true, true, true, true, true,
             true, true, true, true, true, true, true, true
         ]);
+        Terrier.PRECIP_RAIN_COLORS = Terrier.createColorMap([
+        -10, 0, 
+        0, 2.5, 5.0, 7.5, 
+        10.0, 12.5, 15.0, 17.5, 
+        20.0, 22.5, 25.0, 27.5, 
+        30.0, 32.5, 35.0, 37.5, 
+        40.0, 42.5, 45.0, 47.5, 
+        50.0, 52.5
+        ], [
+            0x00F1F1EF, 0x00F1F1EF,
+            0x00F1F1EF, 0xFFEFF0E8, 0xFFD2F0D2, 0xFFC3E8C5, 
+            0xFFABE1B1, 0xFF96D8A2, 0xFF7ECE90, 0xFF61C37D, 
+            0xFF3FB974, 0xFF19AA65, 0xFF059956, 0xFF048A4C, 
+            0xFF067B40, 0xFF086C37, 0xFF03552B, 0xFF01451A, 
+            0xFFFFE34F, 0xFFFFCE47, 0xFFFFCB49, 0xFFFFB041,
+            0xFFFFA23B, 0xFFFEA13A
+        ], [false, false,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true
+        ]);
+
+        Terrier.PRECIP_SNOW_COLORS = Terrier.createColorMap([
+        -10, 0, 
+        0, 2.5, 5.0, 7.5, 
+        10.0, 12.5, 15.0, 17.5, 
+        20.0, 22.5, 25.0, 27.5, 
+        30.0, 32.5, 35.0, 37.5, 
+        40.0, 42.5, 45.0, 47.5, 
+        50.0, 52.5
+        ], [
+            0x00ADD6DF, 0x00ADD6DF,
+            0x00ADD6DF, 0xFF8FC9D7, 0xFF75C1D2, 0xFF4EB4C5, 
+            0xFF33A7BF, 0xFF009CB7, 0xFF0190B0, 0xFF0984A7, 
+            0xFF03769E, 0xFF0B6893, 0xFF025D8D, 0xFF005080, 
+            0xFF003D72, 0xFF023D76, 0xFF012967, 0xFF002061, 
+            0xFF94052F, 0xFFC4004E, 0xFFE50267, 0xFFF32E8E,
+            0xFFE963AD, 0xFFF32E8E
+        ], [false, false,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true
+        ]);
+        Terrier.PRECIP_FRZR_COLORS = Terrier.createColorMap([
+        -10, 0, 
+        0, 2.5, 5.0, 7.5, 
+        10.0, 12.5, 15.0, 17.5, 
+        20.0, 22.5, 25.0, 27.5, 
+        30.0, 32.5, 35.0, 37.5, 
+        40.0, 42.5, 45.0, 47.5, 
+        50.0, 52.5
+        ], [
+            0x00F4EEE7, 0x00F4EEE7,
+            0x00F4EEE7, 0xFFFAE5DD, 0xFFFFDDD1, 0xFFFFCEBF, 
+            0xFFFFC0AF, 0xFFFFB19E, 0xFFFFA38D, 0xFFFF917C, 
+            0xFFFF826F, 0xFFFF7162, 0xFFFF6053, 0xFFFF534D, 
+            0xFFF9403F, 0xFFF72935, 0xFFEA1B31, 0xFFDB0025, 
+            0xFFDA0026, 0xFFBC0022, 0xFFBC0221, 0xFF930625,
+            0xFF7B0011, 0xFF780211
+        ], [false, false,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true
+        ]);
+        Terrier.PRECIP_SLEET_COLORS = Terrier.createColorMap([
+        0, 
+        0, 2.5, 5.0, 7.5, 
+        10.0, 12.5, 15.0, 17.5, 
+        20.0, 22.5, 25.0, 27.5, 
+        30.0, 32.5, 35.0, 37.5, 
+        40.0, 42.5, 45.0, 47.5, 
+        50.0, 52.5
+        ], [
+            0x00000000,
+            0xFFF8F5F7, 0xFFF5F2F3, 0xFFE9E8EE, 0xFFE8E7F0, 
+            0xFFDEDEEA, 0xFFDBDAEA, 0xFFC7CBE0, 0xFFB8BBD5, 
+            0xFFB8BBD6, 0xFFA8A8CE, 0xFF9897C2, 0xFF9998C3, 
+            0xFF8887B7, 0xFF7C78B1, 0xFF7C78B1, 0xFF6C619A, 
+            0xFF674C9A, 0xFF5B348D, 0xFF58368D, 0xFF4A1B7F,
+            0xFF4C1B80, 0xFF461578
+        ], [false,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true, true, true,
+            true, true
+        ]);
         Terrier.WEATHER_COLORS = Terrier.createColorMap([
             // Fair, Rain, Mix, Snow, Sleet, Freezing Rain, Severe, Thunderstorm, Hail = 8, HIWIND = 9
             // SVRWND = 10, BLZRD = 11, ICING = 12, ICEFOG = 13, FZFOG = 14, FOG = 15, WINDY = 16
             // HAZE = 17, MIST = 18, FZDZ = 19, DRZL = 20, BLSNOW = 21, FIREWX = 22, XHEAT = 23, XCOLD = 24, UNKNOWN
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26
         ], [
             0x00000000, // Fair
             0xFF009100, // Rain
@@ -1126,9 +1464,10 @@ class TerrierModule {
             0xFF777777, // FIREWX = 22
             0xFF777777, // XHEAT = 23
             0xFF777777, // XCOLD = 24
+            0xFF777777, // SMOKE = 25
             0xFFff00ff  // Unknown
         ], [
-            false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true
+            false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true
         ]);
         Terrier.REFLECTIVITY_HRRR_COMPATIBLE = Terrier.createColorMap([
             -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75
@@ -1165,6 +1504,9 @@ class TerrierModule {
             [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
             [0x0006ecec, 0xff00a0f6, 0xff0600f6, 0xff01ff00, 0xff00c801, 
                 0xff009000, 0xffffff04, 0xffe7c102, 0xffff9100, 0xffff0100, 0xffff0100]);
+        Terrier.DEGREE_COLORS = Terrier.createColorMap(
+            [0, 72, 144, 216, 288, 360],
+            [0xFF2A52BD, 0xFF0088DD, 0xFFFFD301, 0xFFFF8B01, 0xFFC23B21, 0xFFA40001]);
         let feetToMm = 25.4;
         Terrier.HAIL_SIZE_COLORS = Terrier.createColorMap(
             [0.0*feetToMm, 0.05*feetToMm, 0.1*feetToMm, 0.15*feetToMm, 0.20*feetToMm, 0.25*feetToMm, 0.40*feetToMm, 
@@ -1221,24 +1563,29 @@ class TerrierModule {
             ])
         let hfeetToMeters = 100.0/3.28084
         Terrier.CLOUD_CEILING2 = Terrier.createColorMap(
-            [0.0*hfeetToMeters,0.1*hfeetToMeters,0.2*hfeetToMeters,0.3*hfeetToMeters,0.4*hfeetToMeters,0.5*hfeetToMeters,0.6*hfeetToMeters,0.7*hfeetToMeters,0.8*hfeetToMeters,0.9*hfeetToMeters,
-             1.0*hfeetToMeters,1.2*hfeetToMeters,1.4*hfeetToMeters,1.6*hfeetToMeters,1.8*hfeetToMeters,
-             2.0*hfeetToMeters,2.2*hfeetToMeters,2.4*hfeetToMeters,2.6*hfeetToMeters,2.8*hfeetToMeters,
-             3.0*hfeetToMeters,3.5*hfeetToMeters,
-             4.0*hfeetToMeters,
-             5.0*hfeetToMeters,
-             6.0*hfeetToMeters,
-             7.0*hfeetToMeters,
-             8.0*hfeetToMeters,
-             9.0*hfeetToMeters,
-             10.0*hfeetToMeters,
-             11.0*hfeetToMeters,
-             12.0*hfeetToMeters,
-             12.0*hfeetToMeters
+            [0.0*hfeetToMeters,1*hfeetToMeters,2*hfeetToMeters,3*hfeetToMeters,4*hfeetToMeters,5*hfeetToMeters,6*hfeetToMeters,7*hfeetToMeters,8*hfeetToMeters,9*hfeetToMeters,
+             10*hfeetToMeters,12.*hfeetToMeters,14*hfeetToMeters,16*hfeetToMeters,18*hfeetToMeters,
+             20*hfeetToMeters,22*hfeetToMeters,24*hfeetToMeters,26*hfeetToMeters,28*hfeetToMeters,
+             30*hfeetToMeters,35*hfeetToMeters,
+
+             40.0*hfeetToMeters,
+             50.0*hfeetToMeters,
+             60.0*hfeetToMeters,
+             80.0*hfeetToMeters,
+             100.0*hfeetToMeters,
+             140.0*hfeetToMeters,
+             180.0*hfeetToMeters,
+             220.0*hfeetToMeters,
+             260.0*hfeetToMeters,
+             300.0*hfeetToMeters,
             ],
             [0xFF5D0E63,0xFF8C1A94,0xFFBB27C6,0xFFEA33F7,0xFFF19EFA,0xFFA02015,0xFFEA3323,0xFFEC5B29,0xFFEE8044,0xFFF3AE3D,      
              0xFFE6E687,0xFFFBE779,0xFFFFFF79,0xFFFFFF65,0xFFFEF852,
              0xFF91FCFE,0xFF68E0FB,0xFF469DF8,0xFF255AF6,0xFF0600F5,
+             0xFF1D4A0F,
+             0xFF215112,
+
+             0xFF1D4A0F,
              0xFF1D4A0F,
              0xFF215112,
              0xFF275D16,
@@ -1247,10 +1594,7 @@ class TerrierModule {
              0xFF44982A,
              0xFF4EAC31,
              0xFF57BF38,
-             0xAA61D33F,
-             0xDD6BE745,
-             0x006BE745,
-             0x00000000                 
+             0xFFFFFFFF
             ])
         let statMileToMeters = 1609.34
         Terrier.VISIBILITY_COLORS_NOT_GREY = Terrier.createColorMap(
@@ -1624,7 +1968,7 @@ class TerrierModule {
         // Emscripten is expecting this global Module to be defined
         //  and it will merge these contents with its own
         globalThis.Module = {
-            preRun: [],
+            preRun: preRunWithoutBlockingSourceMap(),
             postRun: [],
             emInitialized: false, // Set when the Emscripten runtime is loaded
             doMapInit: true,      // MapLibre not currently deferred, can we do that?
@@ -1638,15 +1982,8 @@ class TerrierModule {
             debugTemp: false,
             debugWind: false,
             debugRadar: false,
+            debugPrecip: false,
             numConnections: Terrier.numConnections,
-
-            locateFile: (function (path, scriptDir) {
-                  if (path.includes('wasm')) {
-                    return wgWASMurl
-                  }
-                  return scriptDirectory + path;
-                }
-            ),
 
             print: (function () {
                 return function (text) {
@@ -1686,6 +2023,7 @@ class TerrierModule {
                 globalThis.Module.tempCadence = [-24 * 3600, 24 * 3600, 40];
                 globalThis.Module.windCadence = [-25 * 3600, 24 * 3600, 40];
                 globalThis.Module.radarCadence = [-2 * 3600, 0 * 3600, 40];
+                globalThis.Module.precipCadence = [-2 * 3600, 0 * 3600, 40];
 
                 if (globalThis.Module.doMapInit) {
                     Terrier.initFunc()
@@ -1712,26 +2050,75 @@ class TerrierModule {
             // console.log("loadLibrary() called")
             // Have the main WhirlyGlobe web module load itself
             //  this also kicks off Emscriten
-            var s = document.createElement('script');
+            let s = document.createElement('script');
             s.type = 'text/javascript';
-            // If it's resolved to an absolute path just load that
-            if (wgJSurl.includes('/')) {
-                s.src = wgJSurl
-            } else {
-                if  (typeof self != 'undefined' && self.location && self.location.href) {
-                    s.src = self.location.href + wgJSurl;
-                } else {
-                    if (typeof document != 'undefined' && document.currentScript) {
-                        s.src = document.currentScript.src + wgJSurl;
-                    } else {
-                        s.src = wgJSurl;
-                    }
-                }
-            }
+            // Note: May cause problems if you need an absolute path
+            s.src = 'WhirlyGlobeWeb.js';
             s.defer = 'defer';
             document.body.appendChild(s);            
             this.libraryLoaded = true
         }
+    }
+
+    /**
+     * Default numeric TrrWindTrails parameters from the native module.
+     * The values live on TrrWindTrails and are not copied here.
+     * @returns {Object|null} trailCount, trailLifetime, trailWidth, trailAdvance, centerCount, minLength, trailVelExp, minVelocity, maxVelocity, texRate, texVelRate, texVelExp, turnAngleLimit, turnErrorLimit, fadeIn, fadeOut, trailOpacity, texPeriod, texOffsetX, texOffsetY, sampleMode
+     */
+    windTrailDefaults() {
+        const Type = globalThis.Module && globalThis.Module.TrrWindTrails
+        if (!Type) {
+            return null
+        }
+        if (typeof Type.defaults === 'function') {
+            try {
+                return Type.defaults()
+            } catch (e) {
+                // The loaded module may predate defaults().
+            }
+        }
+        // A fresh instance still carries the member initializers.
+        let sample = null
+        try {
+            sample = new Type('')
+            const defaults = {}
+            WIND_TRAIL_FIELDS.forEach((name) => {
+                try {
+                    const value = Number(sample[name])
+                    if (Number.isFinite(value)) {
+                        defaults[name] = value
+                    }
+                } catch (e) {
+                    // The loaded module may predate this property.
+                }
+            })
+            return defaults
+        } catch (e) {
+            return null
+        } finally {
+            if (sample) {
+                sample.delete()
+            }
+        }
+    }
+
+    /**
+     * Wind speed color maps the raster and the trails can share.
+     * Each entry is { id, name, map }.
+     */
+    windColorMaps() {
+        const entries = [
+            ['grey', 'Grey', Terrier.WIND_COLORS_GREY],
+            ['color', 'Color', Terrier.WIND_COLORS_NOT_GREY],
+            ['noaa', 'NOAA', Terrier.WIND_NOAA],
+        ]
+        const maps = []
+        entries.forEach((entry) => {
+            if (entry[2]) {
+                maps.push({ id: entry[0], name: entry[1], map: entry[2] })
+            }
+        })
+        return maps
     }
 
     /**
@@ -1791,11 +2178,14 @@ class TerrierModule {
             switch(variable.units.toLowerCase()) {
                 case "w/m^2":
                     return Terrier.RADIATION_FLUX
+                case "degrees":
+                    return Terrier.DEGREE_COLORS;
             }
         }
+
         switch (variable.dataType.toLowerCase()) {
             case "reflectivity":
-                return Terrier.REFLECTIVITY_HRRR_COMPATIBLE;
+                return Terrier.PRECIP_RAIN_COLORS;
             case "temperature":
                 return Terrier.TEMP_COLORS_NOT_GREY;
             case "wind_uv":
@@ -1840,6 +2230,24 @@ class TerrierModule {
     }
 
     /**
+     * If the variable is an enumerated type, this will
+     * return a list of strings for that enumerated type.
+     * 
+     * @param {Dictionary} variable 
+     * @returns A list of strings.
+     */
+    enumValuesForVariable(variable) {
+        if (variable.name == 'weather') {
+            return ['Fair', 'Rain', 'Mixed', 'Snow', 'Sleet', 'Freezing Rain', 'Severe', 'Thunderstorm',
+                    'Hail', 'Extreme Wind', 'Severe Wind', 'Blizzard', 'Icing', 'Ice Fog', 'Freezing Fog',
+                    'Fog', 'Very Windy', 'Haze', 'Mist', 'Freezing Drizzle', 'Drizzle', 'Blowing Snow',
+                    'Fire Weather', 'Heat Advisory', 'Extreme Cold', 'Smoke', 'Unknown']
+        }
+
+        return []
+    }
+
+    /**
      * Boxer stacks know what is in them and we can ask for that information to figure
      * out which layers to display and what levels they may have.  We don't get that
      * information by default, but if you ask for it, Terrier will fetch it and
@@ -1869,7 +2277,7 @@ class TerrierModule {
      */
     fetchStackContents(fetchFunc, failFunc) {
         // TODO: We'll move this into the stack at some point
-        var endpoint = ''
+        let endpoint = ''
         if (this.stackName.includes('localhost')) {
             endpoint = "http://" + this.stackName
         } else {
@@ -1948,7 +2356,7 @@ class TerrierModule {
      * @returns {Array.string} Levels supported for the data type
      */
     variableLevelsForStack(dataType) {
-        var levels = new Set([])
+        let levels = new Set([])
         if (!this.stackContents) {
             return Array.from(levels)
         }
@@ -1977,7 +2385,7 @@ class TerrierModule {
      * @returns {Dict} All the valid layer names for a stack with values that describe the variable.
      */
     variablesForStack() {
-        var variables = {}
+        let variables = {}
         if (!this.stackContents) {
             return Array.from(variables)
         }
@@ -2005,7 +2413,7 @@ class TerrierModule {
      * These can be used to filter variables later.
      */
     regionsForStack() {
-        var regions = new Set([])
+        let regions = new Set([])
         if (!this.stackContents) {
             return Array.from(regions)
         }
@@ -2022,7 +2430,7 @@ class TerrierModule {
      * used to filter in other query functions.
      */
     sourcesForStack() {
-        var sources = new Set([])
+        let sources = new Set([])
         if (!this.stackContents) {
             return Array.from(sources)
         }
@@ -2051,7 +2459,7 @@ class TerrierModule {
      * @returns A list of disambiguated sources to add to a display.
      */
     sourcesForVariable(params) {        
-        var sources = new Array()
+        let sources = new Array()
         if (!this.stackContents) {
             return sources
         }
@@ -2062,28 +2470,28 @@ class TerrierModule {
             console.log("Must at least match to variable name in sourcesForVariable.")
             return
         }
-        var variableMatch = params['variable']
+        let variableMatch = params['variable']
         if (typeof variableMatch != "string") {
             console.log("Must specify variable as single string.")
             return
         }
-        var sourceMatch = 'source' in params ? params['source'] : null
+        let sourceMatch = 'source' in params ? params['source'] : null
         if (typeof sourceMatch == "string") {
             sourceMatch = [sourceMatch]
         }
-        var regionMatch = 'region' in params ? params['region'] : null
+        let regionMatch = 'region' in params ? params['region'] : null
         if (typeof regionMatch == "string") {
             regionMatch = [regionMatch]
         }
-        var boundsMatch = 'bounds' in params ? params['bounds'] : null
-        var productMatch = 'product' in params ? params['product'] : null
+        let boundsMatch = 'bounds' in params ? params['bounds'] : null
+        let productMatch = 'product' in params ? params['product'] : null
         if (typeof productMatch == "string") {
             productMatch = [productMatch]
         }
-        var levelMatch = 'level' in params ? params['level'] : null
-        var intervalMatch = 'interval' in params ? params['interval'] : null
+        let levelMatch = 'level' in params ? params['level'] : null
+        let intervalMatch = 'interval' in params ? params['interval'] : null
         this.stackContents.sources.forEach( source => {
-            var sourceMatched = true
+            let sourceMatched = true
             if (sourceMatch) {  
                 sourceMatched = false
                 sourceMatch.forEach( match => {
@@ -2095,7 +2503,7 @@ class TerrierModule {
 
             if (sourceMatched) {
                 source.regions.forEach( region => {
-                    var regionMatched = true
+                    let regionMatched = true
                     if (regionMatch) {  
                         regionMatched = false
                         regionMatch.forEach( match => {
@@ -2105,7 +2513,7 @@ class TerrierModule {
                         })              
                     }
                     
-                    var boundsMatched = true
+                    let boundsMatched = true
                     if (boundsMatch) {
                         boundsMatched = TerrierInsideOrOnEdgeOneWay(region.geobounds, boundsMatch) ||
                                         TerrierInsideOrOnEdgeOneWay(boundsMatch, region.geobounds) ||
@@ -2114,7 +2522,7 @@ class TerrierModule {
                     }
                     if (regionMatched && boundsMatched) {
                         for (const product of region.products) {
-                            var productMatched = true
+                            let productMatched = true
                             if (productMatch) {  
                                 productMatched = false
                                 productMatch.forEach( match => {
@@ -2125,9 +2533,9 @@ class TerrierModule {
                             }    
 
                             if (productMatched) {
-                                var foundVariable = false
+                                let foundVariable = false
                                 product.variables.forEach( variable => {
-                                    var variableMatched = true
+                                    let variableMatched = true
                                     if (variableMatch) {  
                                         variableMatched = false
                                         if (variableMatch.toLowerCase() == variable.name.toLowerCase()) {
@@ -2135,8 +2543,8 @@ class TerrierModule {
                                         }
                                     }    
                                     if (variableMatched) {
-                                        var levelMatched = true
-                                        var levelName = variable.levels.length > 0 ? variable.levels[0] : "none"
+                                        let levelMatched = true
+                                        let levelName = variable.levels.length > 0 ? variable.levels[0] : "none"
                                         if (levelMatch) {
                                             levelMatched = false
                                             variable.levels.forEach(level => {
@@ -2146,8 +2554,8 @@ class TerrierModule {
                                                 }
                                             })
                                         }
-                                        var intervalMatched = true
-                                        var intervalName = variable.intervals.length > 0 ? variable.intervals[0] : "none"
+                                        let intervalMatched = true
+                                        let intervalName = variable.intervals.length > 0 ? variable.intervals[0] : "none"
                                         if (intervalMatch) {
                                             intervalMatched = false
                                             variable.intervals.forEach(interval => {
@@ -2159,13 +2567,19 @@ class TerrierModule {
                                         }
                                         if (levelMatched && intervalMatched) {
                                             foundVariable = true
-                                            var newVar = {
+                                            // Tweak the ordering a bit of it's not global
+                                            let drawOrder = source.order
+                                            if (region.name != 'global') {
+                                                drawOrder = drawOrder + 1
+                                            }
+                                            let newVar = {
                                                 source: source.name,
                                                 region: region.name,
                                                 product: product.name,
                                                 name: variable.name,
                                                 variable: variable.name,
                                                 level: levelName,
+                                                levels: variable.levels,
                                                 interval: intervalName,
                                                 temporalType: variable.temporalType,
                                                 dataType: variable.dataType,
@@ -2175,7 +2589,7 @@ class TerrierModule {
                                                 hasMissingValues: variable.hasEmptyVals,
                                                 zeroNoData: variable.zeroNoData,
                                                 importanceScale: 1.0,
-                                                drawOrder: source.order,
+                                                drawOrder: drawOrder,
                                                 enableForRange: [false,false]
                                             }
                                             if (variable.projection) {
@@ -2198,6 +2612,8 @@ class TerrierModule {
             }
         })
 
+        sources.sort((a, b) => a.drawOrder - b.drawOrder);
+
         return sources
     }
 
@@ -2208,7 +2624,7 @@ class TerrierModule {
      * @param {string} layerName 
      */
     sourcesFromLayerName(layerName,level) {
-        var params = {}
+        let params = {}
         if (level !== undefined) {
             params['level'] = level
         }
@@ -2221,6 +2637,7 @@ class TerrierModule {
                 params['variable'] = 'temperature'
                 break;
             case "radar":
+            case "precip":
                 break;
             case "visual":
                 // TODO: Fix this one
@@ -2328,14 +2745,14 @@ class TerrierModule {
             },
         
             onDrawLayer(info) {
-                var px = canvasLayer._map.getPixelBounds()
+                let px = canvasLayer._map.getPixelBounds()
                 let far = 10.0
                 let near = -10.0
-                var transform = [2.0/(px.max.x-px.min.x), 0.0, 0.0, 0.0,  
+                let transform = [2.0/(px.max.x-px.min.x), 0.0, 0.0, 0.0,  
                                 0.0, -2.0/(px.max.y-px.min.y), 0.0, 0.0,  
                                 0.0, 0.0, -2.0/(far-near), 0.0,
                                 -(px.max.x+px.min.x)/(px.max.x-px.min.x), (px.max.y+px.min.y)/(px.max.y-px.min.y), -(far+near)/(far-near), 1.0]
-                var geoCenter = canvasLayer._map.getCenter()
+                let geoCenter = canvasLayer._map.getCenter()
                 Terrier.ovl.updateTransform(geoCenter.lng, geoCenter.lat, info.zoom, 0.0, transform)
             }
         })        
@@ -2542,11 +2959,11 @@ class TerrierModule {
 
                 let far = 10.0
                 let near = -10.0
-                var transform = [2.0/(scale*(extents[2]-extents[0])), 0.0, 0.0, 0.0,  
+                let transform = [2.0/(scale*(extents[2]-extents[0])), 0.0, 0.0, 0.0,  
                                 0.0, 2.0/(scale*(extents[3]-extents[1])), 0.0, 0.0,  
                                 0.0, 0.0, -2.0/(far-near), 0.0,
                                 -(scale*(extents[2]+extents[0]))/(scale*(extents[2]-extents[0])), -(scale*(extents[3]+extents[1]))/(scale*(extents[3]-extents[1])), -(far+near)/(far-near), 1.0]
-                var geoCenter = frameState.centerLonLat
+                let geoCenter = frameState.centerLonLat
                 
                 Terrier.ovl.updateTransform(geoCenter[0], geoCenter[1], openLayersMap.getView().getZoom(), worldWidth, transform)
             }
@@ -2570,8 +2987,9 @@ class TerrierModule {
         globalThis.Module.enableWind = false
         globalThis.Module.enableTemp = false
         globalThis.Module.enableRadar = false
+        globalThis.Module.enablePrecip = false
         globalThis.Module.enableVisual = false
-        for (var key in globalThis.Module.controllerState) {
+        for (let key in globalThis.Module.controllerState) {
             globalThis.Module.controllerState[key].enabled = false
             // Properly delete controller to avoid WASM memory leaks
             const ctl = globalThis.Module.controllerState[key].controller;
@@ -2586,6 +3004,7 @@ class TerrierModule {
 
         // Clear controller references (already deleted above via controllerState)
         globalThis.Module.radarCtl = null;
+        globalThis.Module.precipCtl = null;
         globalThis.Module.windCtl = null;
         globalThis.Module.tempCtl = null;
         globalThis.Module.visualCtl = null;
